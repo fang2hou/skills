@@ -9,7 +9,7 @@ Contents:
 - [Message format](#message-format)
 - [Protocol limits](#protocol-limits)
 - [Methods](#methods)
-- [Shell session example](#shell-session-example)
+- [Read-only connection check](#read-only-connection-check)
 - [Upstream implementation](#upstream-implementation)
 
 ## MCP tools to control methods
@@ -29,17 +29,11 @@ The `figcraft-live` MCP server ([mcp.md](mcp.md)) maps each MCP tool to the foll
 
 ## Starting the control listener
 
-```sh
-figcraft --control 7979 [file.figcraft|file.svg|image]
-# Or from a source checkout:
-cargo run -p figcraft -- --control 7979
-```
-
-The app listens on `127.0.0.1:<port>` only and never binds to external network interfaces.
+Only `ensure` may start the desktop app. Its `--control <port>` listener binds to `127.0.0.1` only. This is distinct from the upstream agents channel; do not change that channel's settings to recover this connection.
 
 ## Message format
 
-The socket uses newline-delimited JSON (NDJSON): send one JSON request line and read one JSON reply line in order.
+The socket uses newline-delimited JSON (NDJSON): send one JSON request line and read one JSON reply line in order. The example below shows the legacy envelope. On token-protected listeners, the first request on **each connection** also needs a top-level `token` string. The gateway reads the per-port file privately and sends it with each new authenticated connection; no token belongs in an MCP tool argument. See the [upstream wire protocol](https://github.com/storytold/figcraft/blob/v0.20.0/docs/control-protocol.md).
 
 ```json
 {"id": 1, "method": "engine.execute", "params": {"command": "frame.create", "params": {"width": 390, "height": 844}}}
@@ -102,20 +96,9 @@ Requests execute on the UI thread at the start of the next frame. If a UI reques
 
 Every method accepts an optional `window` ID (`0` is the main window). When omitted, requests target the most recently focused window.
 
-## Shell session example
+## Read-only connection check
 
-`/dev/tcp` redirection is a Bash built-in (not supported in `zsh`). Run this snippet in `bash`:
-
-```sh
-port=7979
-figcraft --control "$port" &
-exec 3<>/dev/tcp/127.0.0.1/"$port"
-echo '{"id":1,"method":"engine.execute","params":{"command":"frame.create","params":{"preset":"iPhone 16","x":0,"y":0}}}' >&3
-read -r reply <&3; echo "$reply"
-echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >&3
-read -r reply <&3; echo "$reply"
-exec 3<&- 3>&-
-```
+Use the `status` stdio probe in [MCP debugging](mcp.md#debugging). It checks `window.list` without launching, focusing, editing, or exposing the socket credential. An authentication rejection means a listener answered, not that the app needs restarting.
 
 ## Upstream implementation
 

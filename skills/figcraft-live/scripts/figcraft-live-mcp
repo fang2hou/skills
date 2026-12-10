@@ -18,7 +18,7 @@
 # may spend up to FIGCRAFT_START_WAIT launching the app.
 set -u
 
-SERVER_VERSION=4.2
+SERVER_VERSION=4.3
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/figcraft"
 DEFAULT_PORT=7979
 READ_TIMEOUT=65 # control-channel UI requests time out at 60 s
@@ -114,26 +114,73 @@ find_app() {
 port_open() { (exec 3<>/dev/tcp/127.0.0.1/"$1") >/dev/null 2>&1; }
 
 rpc_port=
+authenticated=false
 REPLY=
+auth_error() { die "FigCraft control authentication failed on port $rpc_port; check the app's private control directory (FIGCRAFT_CONTROL_DIR). Leave the app running."; }
+
+control_dir() {
+  if [ -n "${FIGCRAFT_CONTROL_DIR:-}" ]; then printf '%s' "$FIGCRAFT_CONTROL_DIR"
+  elif [ "${FIGCRAFT_CONFIG_DIR+x}" = x ]; then
+    [ -n "$FIGCRAFT_CONFIG_DIR" ] || return 1
+    printf '%s/control' "$FIGCRAFT_CONFIG_DIR"
+  elif [ "$(uname -s)" = Darwin ]; then printf '%s/Library/Application Support/FigCraft/control' "$HOME"
+  else printf '%s/FigCraft/control' "${XDG_CONFIG_HOME:-$HOME/.config}"
+  fi
+}
+
+send_authenticated() {
+  local directory file mode
+  directory="$(control_dir)" || return 1
+  file="$directory/$rpc_port.token"
+  [[ -f "$file" && -r "$file" && -O "$file" && ! -L "$file" ]] || return 1
+  [ "$(wc -c <"$file")" -le 4096 ] || return 1
+  if [ "$(uname -s)" = Darwin ]; then
+    /usr/sbin/lsof -nP -a -u "$EUID" -iTCP@127.0.0.1:"$rpc_port" -sTCP:LISTEN -Fp >/dev/null 2>&1 || return 1
+    mode="$(stat -f %Lp "$file")" || return 1
+  else
+    awk -v addr="$(printf '0100007F:%04X' "$rpc_port")" -v uid="$EUID" \
+      '$2 == addr && $4 == "0A" && $8 == uid { found=1 } END { exit !found }' /proc/net/tcp || return 1
+    mode="$(stat -c %a "$file")" || return 1
+  fi
+  [[ "$mode" = 600 || "$mode" = 400 ]] || return 1
+  jq -eRsc --arg m "$1" --argjson p "$2" '
+    sub("[[:space:]]+$"; "") | select(length > 0) | {id: 1, method: $m, params: $p, token: .}' <"$file" >&3 2>/dev/null
+}
+
+auth_challenge() {
+  jq -e '.id == 1 and .ok == false and (.error | strings | startswith("this FigCraft control channel needs its token"))' >/dev/null 2>&1 <<<"$REPLY"
+}
+
 rpc() { # $1 method, $2 params JSON object; rc: 0 ok, 2 connect, 3 timeout
   local method="$1" params="$2" line rc
   REPLY=
   if ! { exec 3<>/dev/tcp/127.0.0.1/"$rpc_port"; } 2>/dev/null; then return 2; fi
-  printf '%s\n' "$(jq -cn --arg m "$method" --argjson p "$params" '{id: 1, method: $m, params: $p}')" >&3 || {
+  if "$authenticated"; then
+    send_authenticated "$method" "$params" || auth_error
+  elif ! jq -cn --arg m "$method" --argjson p "$params" '{id: 1, method: $m, params: $p}' >&3; then
     exec 3<&- 3>&-
     return 2
-  }
+  fi
   IFS= read -r -t "$READ_TIMEOUT" line <&3
   rc=$?
   exec 3<&- 3>&-
   [ "$rc" -eq 0 ] || return 3
   REPLY="$line"
+  if "$authenticated" && auth_challenge; then auth_error; fi
 }
 
 is_figcraft() { # $1 port
   rpc_port="$1"
+  [[ "$rpc_port" =~ ^[1-9][0-9]{0,4}$ ]] && ((rpc_port <= 65535)) || die 'invalid FigCraft control port'
+  authenticated=false
   rpc window.list '{}' || return 1
-  jq -e '.ok == true' >/dev/null 2>&1 <<<"$REPLY"
+  if auth_challenge; then
+    authenticated=true
+    rpc window.list '{}' || die "authenticated FigCraft probe failed on port $rpc_port"
+  fi
+  jq -e '.ok == true and (.result | type == "array")' >/dev/null 2>&1 <<<"$REPLY" && return 0
+  if "$authenticated"; then die "authenticated window.list failed on port $rpc_port"; fi
+  return 1
 }
 
 lock() { # serialize concurrent launches (two agents, same repo)
@@ -141,8 +188,7 @@ lock() { # serialize concurrent launches (two agents, same repo)
   mkdir -p "$STATE_DIR"
   while ! mkdir "$STATE_DIR/.lock" 2>/dev/null; do
     if [ "$waited" -ge 180 ]; then
-      rmdir "$STATE_DIR/.lock" 2>/dev/null && log "broke a stale launch lock"
-      break
+      die 'timed out waiting for the FigCraft launch lock; no app was started'
     fi
     sleep 0.25
     waited=$((waited + 1))
@@ -176,37 +222,22 @@ launch_on() { # $1 port; rc 1 with LAUNCH_ERR on failure
 
 candidate_ports() { # ordered: pinned, remembered, default, then repo-derived
   local d
+  if [ -n "${FIGCRAFT_PORT:-}" ]; then printf '%s\n' "$FIGCRAFT_PORT"; return; fi
   d="$(derived_port)"
-  printf '%s\n' "${FIGCRAFT_PORT:-}" "$(state_port)" "$DEFAULT_PORT" "$d" "$((d + 1))" "$((d + 2))"
+  printf '%s\n' "$(state_port)" "$DEFAULT_PORT" "$d" "$((d + 1))" "$((d + 2))"
 }
 
 ORIGIN=
 ensure_instance() { # sets rpc_port/ORIGIN; the ONLY path that launches the app
-  local p state_p
-  state_p="$(state_port)"
-
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    if is_figcraft "$p"; then
-      [ -n "${FIGCRAFT_PORT:-}" ] && [ "$p" != "$FIGCRAFT_PORT" ] && continue
-      rpc_port="$p"
-      ORIGIN=adopted
-      if [ "$p" = "$state_p" ] && [ -n "$(state_origin)" ]; then
-        ORIGIN="$(state_origin)"
-      fi
-      write_state "$p" "$ORIGIN"
-      return 0
-    fi
-    if [ -n "${FIGCRAFT_PORT:-}" ] && [ "$p" = "$FIGCRAFT_PORT" ] && port_open "$p"; then
-      ENSURE_ERR="FIGCRAFT_PORT=$p is busy and is not FigCraft"
-      return 1
-    fi
-  done < <(candidate_ports)
-
+  local p
   lock
+  if resolve_running; then write_state "$rpc_port" "$ORIGIN"; return 0; fi
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    port_open "$p" && continue # closed port: take it
+    if port_open "$p"; then
+      if [ -n "${FIGCRAFT_PORT:-}" ]; then ENSURE_ERR="FIGCRAFT_PORT=$p is busy and is not FigCraft"; return 1; fi
+      continue
+    fi
     launch_on "$p" || { ENSURE_ERR="$LAUNCH_ERR"; return 1; }
     is_figcraft "$p" || { ENSURE_ERR="the app opened but did not answer on port $p"; return 1; }
     write_state "$p" started
@@ -223,7 +254,6 @@ resolve_running() { # like ensure_instance but never launches
   state_p="$(state_port)"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    [ -n "${FIGCRAFT_PORT:-}" ] && [ "$p" != "$FIGCRAFT_PORT" ] && continue
     if is_figcraft "$p"; then
       rpc_port="$p"
       ORIGIN=adopted
@@ -265,7 +295,6 @@ error_result() { # $1 message
 t_status() {
   local args="$1"
   if resolve_running; then
-    rpc window.list '{}' || die "control channel failed on port $rpc_port"
     ok_result "$(jq -cn --argjson port "$rpc_port" --arg origin "$ORIGIN" \
       --argjson windows "$(jq -c '.result // []' <<<"$REPLY")" \
       '{running: true, port: $port, origin: $origin, windows: $windows}')"
@@ -298,7 +327,8 @@ t_ensure() {
     doc="$(printf '%s' "$REPLY" | jq -c '.result | {opened: "new", tab: .}')"
   fi
   if [ "$raise" = "true" ]; then
-    rpc window.focus '{"id": 0}' >/dev/null 2>&1 || true
+    rpc window.focus '{"id": 0}' || die "window.focus failed on port $rpc_port"
+    die_on_error_reply
   fi
   ok_result "$(jq -cn --arg origin "$origin" --argjson port "$port" --argjson doc "$doc" \
     '{instance: $origin, port: $port, document: $doc}')"
