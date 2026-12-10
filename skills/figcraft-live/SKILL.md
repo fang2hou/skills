@@ -12,7 +12,7 @@ compatibility: >
   runs anywhere figcraft-cli is installed.
 metadata:
   author: fang2hou
-  version: "4.2"
+  version: "4.3"
 ---
 
 # FigCraft Live
@@ -46,6 +46,8 @@ Drive live design in the FigCraft desktop app through the lazy `figcraft-live` M
 3. If they are missing, install and register the MCP server yourself from the spec below. Work out from your own environment's documentation how it registers MCP servers; do not assume a particular client. Tell the user before changing any global configuration, and tell them if a reload or session restart is needed before the tools appear.
 4. If registration fails or cannot be done from this environment, stop and report the error. Do not launch the app by hand or fall back to headless CLI editing.
 5. Report the preflight result in your first progress note.
+
+If `status` reports a control authentication error, leave the window open. Update the installed gateway and reload only the client's MCP connection, then verify `status` as described in [references/mcp.md](references/mcp.md#debugging). The headless CLI version does not determine the desktop control protocol.
 
 **MCP server spec:**
 
